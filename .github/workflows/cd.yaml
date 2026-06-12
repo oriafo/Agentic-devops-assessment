@@ -1,0 +1,176 @@
+name: CD Pipeline
+
+on:
+  push:
+    branches:
+      - devel
+      - stage
+ 
+  pull_request:
+    branches:
+      - stage
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TERRAFORM_VERSION: "latest"
+  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+  AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+  AWS_DEFAULT_REGION: us-east-1
+
+jobs:
+  # ============================================================================
+  # CD JOBS - Run on push to devel/stage only (no CI re-run needed)
+  # ============================================================================
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'push' && github.ref_name || '' }}
+    env:
+      DEPLOY_ENV: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+    outputs:
+      plan_exists: ${{ steps.plan.outputs.exitcode }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_PLAN_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_PLAN_SECRET_ACCESS_KEY }}  
+          aws-region: us-east-1
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: terraform/environments/${{ env.DEPLOY_ENV }}
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: terraform/environments/${{ env.DEPLOY_ENV }}
+
+      - name: Terraform Plan
+        id: plan
+        run: terraform plan -no-color -out=tfplan
+        working-directory: terraform/environments/${{ env.DEPLOY_ENV }}
+        env:
+          TF_VAR_container_image: ""
+          TF_VAR_container_port: "80"
+        continue-on-error: true
+
+      - name: Upload Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ env.DEPLOY_ENV }}
+          path: terraform/environments/${{ env.DEPLOY_ENV }}/tfplan
+          
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    needs: [plan]
+    if: github.event_name == 'push'
+    outputs:
+      ecr_repository_url: ${{ steps.outputs.outputs.ecr_repository_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: terraform/environments/${{ github.ref_name }}
+
+      - name: Download Plan
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ github.ref_name }}
+          path: terraform/environments/${{ github.ref_name }}/
+
+      - name: Terraform Apply
+        run: terraform apply -no-color -auto-approve tfplan
+        working-directory: terraform/environments/${{ github.ref_name }}
+
+  docker-build:
+    name: Docker Build & Push
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    if: github.event_name == 'push'
+    needs: [apply]
+    outputs:
+      image_uri: ${{ steps.build.outputs.image_uri }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Login to ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+        with:
+          mask-password: 'true'
+
+      - name: Build and Push Docker Image
+        id: build
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: rdicidr-${{ github.ref_name }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG -t $ECR_REGISTRY/$ECR_REPOSITORY:latest .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image_uri=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+  # ============================================================================
+  # Deployment job - Update ECS task definition with new image
+  # ============================================================================  
+
+  deploy:
+    name: Deploy to ECS
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    if: github.event_name == 'push'
+    needs: [docker-build, apply]
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Get Current Task Definition
+        id: get-task-def
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition rdicidr-${{ github.ref_name }} \
+            --query 'taskDefinition' > task-definition.json
+          echo "task_definition_arn=$(jq -r '.taskDefinitionArn' task-definition.json)" >> $GITHUB_OUTPUT
+
+      - name: Update Task Definition with New Image
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          service: rdicidr-${{ github.ref_name }}-service
+          cluster: rdicidr-${{ github.ref_name }}-cluster
+          container-name: rdicidr
+          image: ${{ needs.docker-build.outputs.image_uri }}

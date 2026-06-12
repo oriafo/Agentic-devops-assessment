@@ -1,0 +1,121 @@
+name: CI Pipeline
+
+on:
+  pull_request:
+    branches:
+      - devel
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  NODE_VERSION: '18'
+
+jobs:
+  # ============================================================================
+  # CI JOBS - Run only on PRs to devel from feature branches
+  # ============================================================================
+
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Cache node_modules
+        uses: actions/cache@v3
+        with:
+          path: node_modules
+          key: node-modules-v1-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-v1-
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+  lint:
+    needs: [install]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Restore node_modules
+        uses: actions/cache@v3
+        with:
+          path: node_modules
+          key: node-modules-v1-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-v1-
+
+      - name: Run linter
+        run: npm run lint
+
+      - name: Format code with Prettier
+        run: npm run format
+
+      - name: Verify formatting
+        run: npm run prettier
+
+  test:
+    needs: [lint]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Restore node_modules
+        uses: actions/cache@v3
+        with:
+          path: node_modules
+          key: node-modules-v1-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-v1-
+
+      - name: Run tests
+        env:
+          CI: true
+          REACT_APP_API_URL: ${{ secrets.REACT_APP_API_URL }}
+        run: npm run test
+
+  build:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v3
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '18'
+
+      - name: Restore node_modules
+        uses: actions/cache@v3
+        with:
+          path: node_modules
+          key: node-modules-v1-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            node-modules-v1-
+
+      - name: Build project
+        run: npm run build
+        env:
+          NODE_OPTIONS: --openssl-legacy-provider

@@ -1,0 +1,13 @@
+# AWS Configuration
+aws_region = "us-east-1"
+app_name   = "rdicidr"
+
+# Container Configuration
+# Leave empty "" to use auto-created ECR repository
+# Or provide custom ECR image URI
+container_image = ""
+
+# Service Configuration
+container_port    = 80
+health_check_path = "/health"
+desired_count     = 2
